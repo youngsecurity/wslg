@@ -93,13 +93,19 @@ jobs:
           WESTON_SHA: ${{ matrix.weston_sha }}
         run: |
           set -euo pipefail
-          # Fetch one ref at depth 1 and refuse to continue unless it
-          # resolves to the expected commit.
+          # Fetch one ref and refuse to continue unless it resolves to the
+          # expected commit. Mode "full" fetches history and tags, which
+          # PulseAudio needs because its build derives the version from
+          # git describe. Mode "shallow" fetches depth 1.
           fetch_pinned() {
-            local dir="$1" url="$2" ref="$3" sha="$4" got
+            local mode="$1" dir="$2" url="$3" ref="$4" sha="$5" got
             git init --quiet "$dir"
             git -C "$dir" remote add origin "$url"
-            git -C "$dir" fetch --quiet --depth 1 origin "$ref"
+            if [ "$mode" = shallow ]; then
+              git -C "$dir" fetch --quiet --depth 1 origin "$ref"
+            else
+              git -C "$dir" fetch --quiet --tags origin "$ref"
+            fi
             got="$(git -C "$dir" rev-parse 'FETCH_HEAD^{commit}')"
             if [ "$got" != "$sha" ]; then
               echo "ERROR: $dir: $ref resolved to $got, expected $sha" >&2
@@ -108,11 +114,12 @@ jobs:
             git -C "$dir" checkout --quiet --detach "$got"
             echo "$dir -> $got"
           }
-          fetch_pinned vendor/FreeRDP "$FREERDP_URL" "$FREERDP_SHA" "$FREERDP_SHA"
-          fetch_pinned vendor/pulseaudio "$PULSEAUDIO_URL" "$PULSEAUDIO_SHA" "$PULSEAUDIO_SHA"
-          fetch_pinned vendor/DirectX-Headers-1.0 "$DIRECTX_HEADERS_URL" "$DIRECTX_HEADERS_REF" "$DIRECTX_HEADERS_SHA"
-          fetch_pinned vendor/mesa "$MESA_URL" "$MESA_REF" "$MESA_SHA"
-          fetch_pinned vendor/weston "$WESTON_URL" "$WESTON_REF" "$WESTON_SHA"
+          fetch_pinned full vendor/FreeRDP "$FREERDP_URL" "$FREERDP_SHA" "$FREERDP_SHA"
+          fetch_pinned full vendor/pulseaudio "$PULSEAUDIO_URL" "$PULSEAUDIO_SHA" "$PULSEAUDIO_SHA"
+          fetch_pinned full vendor/DirectX-Headers-1.0 "$DIRECTX_HEADERS_URL" "$DIRECTX_HEADERS_REF" "$DIRECTX_HEADERS_SHA"
+          fetch_pinned shallow vendor/mesa "$MESA_URL" "$MESA_REF" "$MESA_SHA"
+          fetch_pinned full vendor/weston "$WESTON_URL" "$WESTON_REF" "$WESTON_SHA"
+          git -C vendor/pulseaudio describe --abbrev=4 --match='v[0-9]*' HEAD
           du -sh vendor/*
 
       - name: Set up Go for tar2ext4
