@@ -1,0 +1,152 @@
+# Builds private WSLg system distro VHDs for investigation of
+# youngsecurity/wslg issues 1 and 2. Each matrix variant uses the exact
+# head commit of one open microsoft/weston-mirror pull request. The two
+# pull requests conflict with each other in rdprail.c, so they are built
+# as separate variants and not combined.
+#
+# Nothing here publishes or installs anything. The VHDs are kept as short
+# lived workflow artifacts.
+#
+# Triggers: manual start works only once this file exists on the default
+# branch. Until then the workflow runs when this file itself changes on
+# dev-joe, and on no other push.
+name: Build private system distro
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [dev-joe]
+    paths:
+      - .github/workflows/build-system-distro.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-system-distro-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Vendor pins. FreeRDP and PulseAudio match the commits reported by the
+  # WSLg 1.0.73.2 system distro under investigation. DirectX-Headers and
+  # Mesa follow CONTRIBUTING.md.
+  FREERDP_URL: https://github.com/microsoft/FreeRDP-mirror
+  FREERDP_SHA: c4030980b29322a9cb2190711a5fadeeeb8b6a33
+  PULSEAUDIO_URL: https://github.com/microsoft/PulseAudio-mirror
+  PULSEAUDIO_SHA: c33051f2296af748ac5cd13e51abfac4d129e4c7
+  DIRECTX_HEADERS_URL: https://github.com/microsoft/DirectX-Headers.git
+  DIRECTX_HEADERS_REF: refs/tags/v1.608.0
+  DIRECTX_HEADERS_SHA: cf123266ce6f1e9a6e700642edb6356bff1e3d55
+  MESA_URL: https://gitlab.freedesktop.org/mesa/mesa.git
+  MESA_REF: refs/tags/mesa-23.1.0
+  MESA_SHA: be4f7fb656180ab55a50eff01f36672b0bf5f146
+  WESTON_URL: https://github.com/microsoft/weston-mirror
+
+jobs:
+  build:
+    name: ${{ matrix.variant }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # microsoft/weston-mirror pull request 181, X11 window teardown
+          # on unmap. Based on weston-mirror working at 7fbf6931.
+          - variant: pr181-x11-unmap
+            weston_ref: refs/pull/181/head
+            weston_sha: 2b5892810ecfe01dd9672525be702b933e78890c
+          # microsoft/weston-mirror pull request 172, popup placement and
+          # RAIL window synchronization. Based on weston-mirror at a7e35fda.
+          - variant: pr172-popup-sync
+            weston_ref: refs/pull/172/head
+            weston_sha: d3f42ec964106b74fef70618b5dab3907464937b
+    steps:
+      - name: Disk and memory before
+        run: |
+          df -h / /mnt || true
+          free -g
+          nproc
+
+      - name: Remove unused preinstalled toolchains
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /usr/local/.ghcup /opt/hostedtoolcache/CodeQL || true
+          df -h /
+
+      - name: Check out wslg
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Fetch upstream version tags
+        run: |
+          # The fork carries no release tags. The version script needs them.
+          # A failure here only makes the build fall back to the "dev" version.
+          git fetch --quiet --tags https://github.com/microsoft/wslg || true
+          git describe --tags --match '*.*.*' --exclude '*.*.*.*' --abbrev=1 || true
+
+      - name: Fetch pinned vendor sources
+        env:
+          WESTON_REF: ${{ matrix.weston_ref }}
+          WESTON_SHA: ${{ matrix.weston_sha }}
+        run: |
+          set -euo pipefail
+          # Fetch one ref at depth 1 and refuse to continue unless it
+          # resolves to the expected commit.
+          fetch_pinned() {
+            local dir="$1" url="$2" ref="$3" sha="$4" got
+            git init --quiet "$dir"
+            git -C "$dir" remote add origin "$url"
+            git -C "$dir" fetch --quiet --depth 1 origin "$ref"
+            got="$(git -C "$dir" rev-parse 'FETCH_HEAD^{commit}')"
+            if [ "$got" != "$sha" ]; then
+              echo "ERROR: $dir: $ref resolved to $got, expected $sha" >&2
+              exit 1
+            fi
+            git -C "$dir" checkout --quiet --detach "$got"
+            echo "$dir -> $got"
+          }
+          fetch_pinned vendor/FreeRDP "$FREERDP_URL" "$FREERDP_SHA" "$FREERDP_SHA"
+          fetch_pinned vendor/pulseaudio "$PULSEAUDIO_URL" "$PULSEAUDIO_SHA" "$PULSEAUDIO_SHA"
+          fetch_pinned vendor/DirectX-Headers-1.0 "$DIRECTX_HEADERS_URL" "$DIRECTX_HEADERS_REF" "$DIRECTX_HEADERS_SHA"
+          fetch_pinned vendor/mesa "$MESA_URL" "$MESA_REF" "$MESA_SHA"
+          fetch_pinned vendor/weston "$WESTON_URL" "$WESTON_REF" "$WESTON_SHA"
+          du -sh vendor/*
+
+      - name: Set up Go for tar2ext4
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: stable
+          cache: false
+
+      - name: Build system distro VHD
+        run: ./build-and-export.sh
+
+      - name: Collect outputs
+        env:
+          VARIANT: ${{ matrix.variant }}
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          mv system_x64.vhd "out/system_x64-${VARIANT}.vhd"
+          tar -xOf system_x64.tar --wildcards '*etc/versions.txt' > "out/versions-${VARIANT}.txt" || true
+          rm -f system_x64.tar
+          (cd out && sha256sum ./*.vhd > "sha256-${VARIANT}.txt")
+          cat "out/versions-${VARIANT}.txt" || true
+          ls -lh out
+
+      - name: Upload VHD
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: system-distro-${{ matrix.variant }}
+          path: out/
+          retention-days: 7
+          if-no-files-found: error
+
+      - name: Disk after
+        if: always()
+        run: |
+          df -h / /mnt || true
+          docker system df || true
